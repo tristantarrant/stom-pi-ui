@@ -66,6 +66,8 @@ from mod.mod_protocol import (
     CMD_SNAPSHOT_DELETE,
     CMD_CONTROL_GET,
     CMD_CONTROL_SET,
+    CMD_CONTROL_PARAM_SET,
+    CMD_FILE_PARAM_SET,
     CMD_CONTROL_PAGE,
     CMD_MENU_ITEM_CHANGE,
     CMD_TUNER_ON,
@@ -205,6 +207,43 @@ kBpmURI ="/bpm"
 CV_PREFIX = 'cv_'
 CV_OPTION = '/cv'
 HW_CV_PREFIX = CV_OPTION + '/graph/' + CV_PREFIX
+
+# MOD hardware re-exports some of its plug-ins under an `urn:mod:` URI (its
+# build renames the bundle URI). A distribution with the upstream bundles
+# installed only has the original URI, so adding a plug-in by the MOD name
+# fails and the feature stays dead — the HMI tuner page stays empty, "send MIDI
+# clock" silently does nothing. The alternatives below keep the port symbols
+# mod-ui uses (TUNER_INPUT_PORT / TUNER_MONITOR_PORT,
+# MIDI_BEAT_CLOCK_SENDER_OUTPUT_PORT), so they are drop-in replacements.
+URI_ALTERNATIVES = {
+    "urn:mod:gxtuner": ("http://guitarix.sourceforge.net/plugins/gxtuner#tuner",),
+    "urn:mod:tuna":    ("http://gareus.org/oss/lv2/tuna#mod",),
+    "urn:mod:mclk":    ("http://gareus.org/oss/lv2/mclk",),
+}
+
+_installed_uri = {}
+
+def get_installed_uri(uri):
+    """`uri`, or the first installed upstream alternative for a MOD URI."""
+    if uri in _installed_uri:
+        return _installed_uri[uri]
+
+    candidates = (uri,) + URI_ALTERNATIVES.get(uri, ())
+
+    for candidate in candidates:
+        try:
+            get_plugin_info(candidate)
+        except Exception:
+            continue
+        if candidate != uri:
+            logging.info("[host] %s is not installed, using %s", uri, candidate)
+        _installed_uri[uri] = candidate
+        return candidate
+
+    # not cached: the bundle may still be added during this session (bundle_add)
+    logging.warning("[host] no installed plug-in for %s (looked for %s)",
+                    uri, ", ".join(candidates))
+    return uri
 
 # TODO: check pluginData['designations'] when doing addressing
 # TODO: hmi_save_current_pedalboard does not send browser msgs, needed?
@@ -531,6 +570,8 @@ class Host(object):
 
         Protocol.register_cmd_callback('ALL', CMD_CONTROL_GET, self.hmi_parameter_get)
         Protocol.register_cmd_callback('ALL', CMD_CONTROL_SET, self.hmi_parameter_set)
+        Protocol.register_cmd_callback('ALL', CMD_CONTROL_PARAM_SET, self.hmi_control_param_set)
+        Protocol.register_cmd_callback('ALL', CMD_FILE_PARAM_SET, self.hmi_file_param_set)
 
         Protocol.register_cmd_callback('ALL', CMD_SCREENSHOT, self.hmi_screenshot)
 
@@ -1355,6 +1396,13 @@ class Host(object):
         if self.isBankFootswitchNavigationOn():
             msgs.append((self.hmi.set_profile_value, [MENU_ID_FOOTSWITCH_NAV, 1])) # FIXME profile as name is wrong
 
+        # Push the profile values (MIDI clock source/send, program-change
+        # channels, stereo links, master-volume mode, play status) on every HMI
+        # (re)connect. profile_apply() sends them too, but at boot it runs
+        # before the companion app is connected, so that "c" message is lost
+        # and the HMI's settings pages would show defaults (and look unsaved).
+        msgs.append((self.hmi.set_profile_values, [self.transport_rolling, self.profile.values]))
+
         def send_boot_msg(_):
             try:
                 func, args = msgs.pop(len(msgs)-1)
@@ -1757,6 +1805,9 @@ class Host(object):
                         valuedata = os.path.realpath(valuedata)
                     parameter[0] = valuedata
                     writable = 1
+                    # keep HMI file pickers in sync with whatever ended up loaded
+                    if valuetype == 'p' and self.hmi.initialized:
+                        self.hmi.send_file_param_current(instance, parameteruri, valuedata, None)
                 else:
                     writable = 0
                 self.msg_callback("patch_set %s %d %s %s %s" % (instance, writable, parameteruri, valuetype, valuedata))
@@ -4390,7 +4441,10 @@ class Host(object):
         self.pedalboard_empty    = False
         self.pedalboard_modified = False
         self.save_state_to_ttl(bundlepath, title, titlesym)
-        save_last_bank_and_pedalboard(0, bundlepath)
+        # Keep the bank the HMI is on: writing 0 here made every save reset the
+        # saved bank to "All Pedalboards", so the next `is` moved the HMI's
+        # selection. Save-as already appends the new pedalboard to this bank.
+        save_last_bank_and_pedalboard(self.bank_id, bundlepath)
 
         def state_saved_cb(ok):
             os_sync()
@@ -5563,6 +5617,14 @@ _:b%i
             callback(True)
             return
 
+        if dir_up == 2 and not (self.supports_factory_banks and bank_id in (0, numUserBanks + 2)):
+            # An absolute request is the HMI *selecting* a bank (pagination uses
+            # 0/1). Track it, so `is` after a reconnect reports the bank being
+            # browsed, and persist it with the loaded pedalboard so a reboot
+            # comes back to it.
+            self.bank_id = bank_id
+            save_last_bank_and_pedalboard(bank_id, self.pedalboard_path or "")
+
         if numBanks <= 9 or bank_id < 4:
             startIndex = 0
         elif bank_id+4 >= numBanks:
@@ -6229,6 +6291,94 @@ _:b%i
         instance_id, portsymbol = self.get_addressed_port_info(hw_id)
         self.hmi_or_cc_parameter_set(instance_id, portsymbol, value, hw_id, callback)
 
+    def hmi_get_instance_name(self, instance):
+        """Resolve a pedalboard block name as sent by the HMI to a mapper instance name.
+
+        Pedalboards name their blocks plainly ("ratatouille"), while the mapper keys
+        plugin instances as "/graph/ratatouille". TTL parsers on the HMI side may hand
+        us the raw name, the "<...>" wrapped one, or an absolute URI resolved against
+        the bundle path; accept all of them.
+        """
+        name = instance.strip()
+
+        if name.startswith('<') and name.endswith('>'):
+            name = name[1:-1]
+
+        if '#' in name:
+            # "file:///…/board.pedalboard#ratatouille" and bare "#ratatouille"
+            name = name.rsplit('#', 1)[-1]
+        elif '://' in name:
+            name = name.rsplit('/', 1)[-1]
+
+        if name.startswith('/graph/'):
+            name = name[7:]
+
+        for candidate in (name, '/graph/' + name, '/' + name):
+            try:
+                self.mapper.get_id_without_creating(candidate)
+                return candidate
+            except KeyError:
+                continue
+
+        return None
+
+    def hmi_control_param_set(self, instance, portsymbol, value, callback):
+        """Set a plugin control port by instance name and symbol (no HW addressing).
+
+        Lets an HMI without physical knobs drive any plugin parameter, the same way
+        the web UI's param_set does. mod-host echoes the value back, which updates
+        pluginData and notifies the browsers.
+        """
+        logging.debug("hmi control param set: %s/%s = %f", instance, portsymbol, value)
+
+        if self.next_hmi_pedalboard_loading:
+            logging.error("hmi_control_param_set, pedalboard loading is in progress")
+            callback(False)
+            return
+
+        name = self.hmi_get_instance_name(instance)
+
+        if name is None:
+            logging.error("hmi_control_param_set: instance '%s' not found", instance)
+            callback(False)
+            return
+
+        if portsymbol == ":bypass":
+            # `:bypass` is the virtual control port every instance has, not an
+            # LV2 port: go through bypass() so pluginData['bypassed'] follows
+            # (that is what the saved board writes as ingen:enabled) and the web
+            # UI is told, instead of leaving it to a raw mod-host param_set.
+            logging.debug("hmi control bypass: %s = %s", instance, "on" if value >= 0.5 else "off")
+            self.bypass(name, value >= 0.5, callback)
+            return
+
+        self.param_set("%s/%s" % (name, portsymbol), value, callback)
+
+    def hmi_file_param_set(self, instance, paramuri, path, callback):
+        """Load a file into a plugin's atom:Path parameter (sample, IR, model...)."""
+        logging.debug("hmi file param set: %s/%s = %s", instance, paramuri, path)
+
+        if self.next_hmi_pedalboard_loading:
+            logging.error("hmi_file_param_set, pedalboard loading is in progress")
+            callback(False)
+            return
+
+        name = self.hmi_get_instance_name(instance)
+
+        if name is None:
+            logging.error("hmi_file_param_set: instance '%s' not found", instance)
+            callback(False)
+            return
+
+        pluginData = self.plugins.get(self.mapper.get_id_without_creating(name), None)
+
+        if pluginData is None or paramuri not in pluginData['parameters']:
+            logging.error("hmi_file_param_set: instance '%s' has no parameter '%s'", instance, paramuri)
+            callback(False)
+            return
+
+        self.patch_set(name, paramuri, path, callback)
+
     def hmi_or_cc_parameter_set(self, instance_id, portsymbol, value, hw_id, callback):
         logging.debug("hmi_or_cc_parameter_set")
 
@@ -6750,11 +6900,13 @@ _:b%i
 
         def tuner_added(resp):
             if resp not in (0, -2, TUNER_INSTANCE_ID): # -2 means already loaded
+                logging.warning("[host] tuner: could not add '%s' (%s)", tuner_uri, resp)
                 callback(False)
                 return
             self.send_notmodified("monitor_output %d %s" % (TUNER_INSTANCE_ID, TUNER_MONITOR_PORT), monitor_added)
 
-        self.send_notmodified("add %s %d" % (TUNER_URI, TUNER_INSTANCE_ID), tuner_added)
+        tuner_uri = get_installed_uri(TUNER_URI)
+        self.send_notmodified("add %s %d" % (tuner_uri, TUNER_INSTANCE_ID), tuner_added)
 
     def hmi_tuner_off(self, callback):
         logging.debug("hmi tuner off")
@@ -6945,8 +7097,16 @@ _:b%i
 
         def midi_beat_clock_sender_added(resp):
             if resp not in (0, -2, MIDI_BEAT_CLOCK_SENDER_INSTANCE_ID): # -2 means already loaded
+                logging.warning("[host] MIDI clock sender: could not add '%s' (%s)", sender_uri, resp)
                 callback(False)
                 return
+
+            # The upstream mclk build free-runs at its `bpm` port by default
+            # (`sync` 0). mod-host is the JACK timebase master and hands
+            # time:Position to every plug-in that supports it, so ask for host
+            # sync: the outgoing clock then follows the pedalboard tempo and
+            # transport instead of a fixed 120 BPM.
+            self.send_notmodified("param_set %d sync 1" % MIDI_BEAT_CLOCK_SENDER_INSTANCE_ID)
 
             # Connect the plug-in to the MIDI output.
             source_port = "effect_%d:%s" % (MIDI_BEAT_CLOCK_SENDER_INSTANCE_ID, MIDI_BEAT_CLOCK_SENDER_OUTPUT_PORT)
@@ -6957,7 +7117,9 @@ _:b%i
 
             callback(True)
 
-        self.send_notmodified("add %s %d" % (MIDI_BEAT_CLOCK_SENDER_URI,
+        sender_uri = get_installed_uri(MIDI_BEAT_CLOCK_SENDER_URI)
+        logging.info("[host] MIDI clock sender: %s (host sync)", sender_uri)
+        self.send_notmodified("add %s %d" % (sender_uri,
                                              MIDI_BEAT_CLOCK_SENDER_INSTANCE_ID), midi_beat_clock_sender_added)
 
     def hmi_menu_set_send_midi_clk_off(self, callback):
